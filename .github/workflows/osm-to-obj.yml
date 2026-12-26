@@ -1,0 +1,97 @@
+name: OSM to OBJ
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-map:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Convert map.osm.xml to OBJ
+        run: |
+          python3 - <<'EOF'
+          import math, xml.etree.ElementTree as ET
+
+          tree = ET.parse("assets/map.osm.xml")
+          root = tree.getroot()
+
+          nodes = {}
+          for n in root.findall("node"):
+              nodes[n.attrib["id"]] = (float(n.attrib["lat"]), float(n.attrib["lon"]))
+
+          ways = []
+          for w in root.findall("way"):
+              refs = [nd.attrib["ref"] for nd in w.findall("nd") if nd.attrib["ref"] in nodes]
+              tags = {t.attrib["k"]: t.attrib["v"] for t in w.findall("tag")}
+              if len(refs) >= 2:
+                  ways.append((refs, tags))
+
+          lat0, lon0 = next(iter(nodes.values()))
+          m_per_lat = 111320.0
+          m_per_lon = 111320.0 * math.cos(math.radians(lat0))
+
+          def to_xz(nid):
+              lat, lon = nodes[nid]
+              return (lon - lon0) * m_per_lon, (lat - lat0) * m_per_lat
+
+          verts = []
+          lines = ["o VanMap"]
+
+          def add_box(cx, cz, w, d, h):
+              base = len(verts) + 1
+              hw, hd = w / 2, d / 2
+              corners = [
+                  (cx - hw, 0, cz - hd), (cx + hw, 0, cz - hd),
+                  (cx + hw, 0, cz + hd), (cx - hw, 0, cz + hd),
+                  (cx - hw, h, cz - hd), (cx + hw, h, cz - hd),
+                  (cx + hw, h, cz + hd), (cx - hw, h, cz + hd),
+              ]
+              for x, y, z in corners:
+                  verts.append(f"v {x:.2f} {y:.2f} {z:.2f}")
+              faces = [
+                  (0,1,2,3), (4,5,6,7),
+                  (0,1,5,4), (1,2,6,5),
+                  (2,3,7,6), (3,0,4,7),
+              ]
+              for a,b,c,d in faces:
+                  lines.append(f"f {base+a} {base+b} {base+c} {base+d}")
+
+          for refs, tags in ways:
+              if "building" in tags:
+                  pts = [to_xz(r) for r in refs]
+                  xs = [p[0] for p in pts]
+                  zs = [p[1] for p in pts]
+                  cx, cz = (min(xs)+max(xs))/2, (min(zs)+max(zs))/2
+                  w = max(4.0, max(xs)-min(xs))
+                  d = max(4.0, max(zs)-min(zs))
+                  try:
+                      levels = float(tags.get("building:levels", "3"))
+                  except ValueError:
+                      levels = 3.0
+                  add_box(cx, cz, w, d, max(4.0, levels * 3.0))
+              elif "highway" in tags:
+                  for i in range(len(refs) - 1):
+                      x1, z1 = to_xz(refs[i])
+                      x2, z2 = to_xz(refs[i+1])
+                      dx, dz = x2 - x1, z2 - z1
+                      length = math.hypot(dx, dz)
+                      if length < 0.5:
+                          continue
+                      nx, nz = -dz / length * 3.5, dx / length * 3.5
+                      base = len(verts) + 1
+                      for px, pz in [(x1-nx, z1-nz), (x1+nx, z1+nz), (x2+nx, z2+nz), (x2-nx, z2-nz)]:
+                          verts.append(f"v {px:.2f} 0.05 {pz:.2f}")
+                      lines.append(f"f {base} {base+1} {base+2} {base+3}")
+
+          with open("van_map.obj", "w", encoding="utf-8") as f:
+              f.write("\n".join(verts + lines))
+          print("Generated van_map.obj with", len(verts), "vertices")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: van-map-obj
+          path: van_map.obj
